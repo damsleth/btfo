@@ -7,10 +7,31 @@
  *   btfo status    print what the headset reports, change nothing
  *   btfo off       force A2DP (recover a stuck call link)
  *
- * macOS refuses the switch while a Bluetooth mouse or keyboard is connected,
- * but only checks at switch time. btfo waits for the blocker to leave, engages,
- * and the device can reconnect afterwards. Disconnect it by hand: there is no
- * public API that drops a BLE HID device.
+ * shal ("stereo HFP allowed", read-only) is bluetoothd's "no incompatible HID
+ * connected" flag, sent to the HAL plugin as
+ * kBTAudioMsgPropertyIncompatibleHidConnected. With shal 0 the switch still
+ * happens, but the HAL picks the 24 kHz stereo codec. It is only read at
+ * switch time: a blocker that connects later leaves a 48 kHz link alone.
+ *
+ * A BLE HID is incompatible while bluetoothd keeps it at a 7.5 ms connection
+ * interval. It moves keyboards to 15 ms by itself, but treats third-party BLE
+ * mice (GAP appearance 0x3c2) as "needs low latency" and leaves them at 7.5.
+ * That exception is a preference. Turned off, mice run at 15 ms and stop
+ * blocking; it applies live, with the mouse connected:
+ *
+ *   sudo defaults write /Library/Preferences/com.apple.bluetooth \
+ *       move3PPLEMSToLegacyMode -bool false
+ *   notifyutil -p com.apple.bluetooth.prefsChanged
+ *
+ * Lowercase "bluetooth" matters: that is the domain bluetoothd reads, and
+ * cfprefsd caches com.apple.Bluetooth apart from it although both are the
+ * same file. Check with: log show --last 1m --predicate
+ * 'process == "bluetoothd"' | grep 'LE HID'  ("Compatible LE HID").
+ *
+ * There is no way in without root: CBController's hid3ppLELegacyMode setter
+ * wants the com.apple.bluetooth.system entitlement, and AMFI kills an ad-hoc
+ * binary that claims it. shal itself is not settable. For any other blocker
+ * btfo waits until it is gone, then engages.
  */
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -133,8 +154,8 @@ find(void)
 	return found;
 }
 
-/* macOS refuses the switch while a Bluetooth mouse/keyboard is connected,
- * and reports it as shal = 0. A missing property counts as not blocked. */
+/* shal = 0: an incompatible HID is connected and a switch would land at
+ * 24 kHz (see top). A missing property counts as not blocked. */
 static int
 blocked(void)
 {
@@ -142,7 +163,8 @@ blocked(void)
 	int b = AudioObjectHasProperty(out, ADDR(SHAL, GLOB)) && !u32(out, SHAL, GLOB);
 
 	if (b && !told)
-		fputs("btfo: blocked by a bluetooth mouse/keyboard, waiting\n", stderr);
+		fputs("btfo: blocked by a bluetooth mouse/keyboard (shal 0), waiting; "
+		    "see btfo.c for the move3PPLEMSToLegacyMode fix\n", stderr);
 	told = b;
 	return b;
 }
