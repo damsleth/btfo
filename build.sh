@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")"
 
-cc -O2 -Wall -o btfo btfo.c \
+cc -O2 -Wall -arch arm64 -arch x86_64 -o btfo btfo.c \
 	-framework CoreAudio \
 	-framework CoreFoundation
 

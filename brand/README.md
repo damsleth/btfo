@@ -7,6 +7,7 @@ An upright gradient earbud pairs with its exact 180°-rotated solid twin as the 
 | Primary lockup on light backgrounds | [SVG](btfo.svg) · [transparent PNG](btfo.png) |
 | Primary lockup on dark backgrounds | [SVG](btfo-reverse.svg) · [transparent PNG](btfo-reverse.png) |
 | Standalone mark | [light background SVG](mark.svg) · [512 px PNG](mark.png) · [dark background SVG](mark-reverse.svg) · [512 px PNG](mark-reverse.png) |
+| Terminal | Drawn by `btfo` itself on start, in half-block pixels (`banner()` in [btfo.c](../btfo.c)); colour off with `NO_COLOR` |
 
 ## GitHub and the web
 

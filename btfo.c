@@ -59,6 +59,42 @@ static int tried;	/* last engage() actually flipped the profile */
 static void onsig(int s) { (void)s; quit = 1; }
 static void msleep(int ms) { usleep(ms * 1000); }
 
+/* Terminal mark: gradient earbud plus its 180-degree twin, the "b".
+ * Two pixel rows per line via half blocks; 256-colour so Terminal.app works. */
+static void
+banner(void)
+{
+	static const char *px[] = {
+		".###. #....",
+		"##### #....",
+		"#.### #....",
+		"##### ####.",
+		".#### #####",
+		"....# ###.#",
+		"....# #####",
+		"....# .###.",
+	};
+	static const int c[] = { 169, 170, 134, 98, 62, 68, 32, 38 };
+	int color = !getenv("NO_COLOR");
+
+	if (!isatty(STDERR_FILENO))
+		return;
+	for (int y = 0; y < 8; y += 2) {
+		for (int x = 0; px[y][x]; x++) {
+			int t = px[y][x] == '#', b = px[y + 1][x] == '#';
+			const char *g = t && b ? "█" : t ? "▀" : b ? "▄" : " ";
+
+			if (color && x < 5 && t && b)
+				fprintf(stderr, "\33[38;5;%d;48;5;%dm▀\33[0m", c[y], c[y + 1]);
+			else if (color && x < 5 && (t || b))
+				fprintf(stderr, "\33[38;5;%dm%s\33[0m", c[y + !t], g);
+			else
+				fputs(g, stderr);
+		}
+		fputc('\n', stderr);
+	}
+}
+
 static UInt32
 u32(AudioObjectID o, UInt32 sel, UInt32 scope)
 {
@@ -317,6 +353,7 @@ main(int argc, char **argv)
 		fputs("usage: btfo [status|off]\n", stderr);
 		return 2;
 	}
+	banner();
 	signal(SIGINT, onsig);
 	signal(SIGTERM, onsig);
 	signal(SIGHUP, onsig);

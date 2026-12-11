@@ -7,7 +7,26 @@
 
 Single-file C CLI that parks AirPods (or any Bluetooth headset reporting Stereo HFP support) in 48 kHz Stereo HFP on macOS, so an app can open the headset mic without music dropping to mono call quality. Uses the same private CoreAudio switch (`'btfo'`) as Hex.
 
-## Install
+## Quickstart
+
+Download `btfo` from the [latest release](https://github.com/damsleth/btfo/releases/latest) (universal binary, Apple Silicon and Intel). Open Terminal and run:
+
+```sh
+cd ~/Downloads
+xattr -d com.apple.quarantine btfo   # browser downloads only: the binary is unsigned
+chmod +x ./btfo
+./btfo
+```
+
+Or download from Terminal, which skips the quarantine step:
+
+```sh
+curl -fLO https://github.com/damsleth/btfo/releases/latest/download/btfo
+chmod +x ./btfo
+./btfo
+```
+
+## Install from source
 
 Requires macOS and `cc` (Xcode Command Line Tools).
 
