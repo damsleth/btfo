@@ -18,6 +18,8 @@ chmod +x ./btfo
 ./btfo
 ```
 
+Skip the `xattr` line and macOS kills `btfo` with a **"btfo" Not Opened** dialog. Click **Done**, run the `xattr` line, then run `./btfo` again.
+
 Or download from Terminal, which skips the quarantine step:
 
 ```sh
