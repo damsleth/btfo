@@ -8,7 +8,8 @@ the CoreAudio and CoreFoundation frameworks. Public repo.
 
 - `./build.sh` builds `./btfo` with `-O2 -Wall`; it must stay warning-free.
   `./build.sh install` copies it to `${PREFIX:-~/.local}/bin`.
-- No test suite. Behaviour needs a real headset: `./btfo status` reads only;
+- `./test.sh` simulates routing and ownership without touching live devices.
+  Hardware checks need a real headset: `./btfo status` reads only;
   `./btfo` engages until Ctrl-C. Say so when a change could not be run.
 
 ## Rules
@@ -17,8 +18,9 @@ the CoreAudio and CoreFoundation frameworks. Public repo.
   properties behave (`shal`, the BLE mouse preference, why there is no
   rootless path). Update it with any new finding; `README.md` restates it for
   users and must agree.
-- Exit must hand the headset back to A2DP (`release()`), including on
-  SIGINT/SIGTERM/SIGHUP. Never leave the link in call mode.
+- On route changes and exit (including SIGINT/SIGTERM/SIGHUP), stop our
+  IOProc. Only hand an idle, confirmed switch of our own back to A2DP.
+  Never reset an existing call or an unknown profile.
 - A failed switch audibly glitches the music. Retries after a failed switch
   back off; waiting on a missing headset or a blocker (`shal 0`) costs
   nothing and polls every 2 s. Never engage while `shal` reads 0.

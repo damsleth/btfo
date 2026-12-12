@@ -3,9 +3,13 @@
  *
  * Build: ./build.sh
  *
- *   btfo           engage, hold until Ctrl-C, then hand the headset back to A2DP
+ *   btfo           engage, hold until Ctrl-C, then restore A2DP if idle
  *   btfo status    print what the headset reports, change nothing
- *   btfo off       force A2DP (recover a stuck call link)
+ *
+ * Follow the macOS default input. Only a successful tacl -> tsco switch
+ * belongs to this process. An existing tsco might be a real call. Never
+ * bounce it, even after a timeout or on exit. A separate "off" process
+ * has no way to establish ownership either.
  *
  * shal ("stereo HFP allowed", read-only) is bluetoothd's "no incompatible HID
  * connected" flag, sent to the HAL plugin as
@@ -52,9 +56,9 @@ enum { SHSP = 'shsp', SHEN = 'shen', SHAL = 'shal', BTFO = 'btfo', AVCP = 'avcp'
        TACL = 'tacl', TSCO = 'tsco', VMVC = 'vmvc' };
 
 static volatile sig_atomic_t quit;
-static AudioObjectID out, in;
+static AudioObjectID out, in;	/* set only after a confirmed switch */
 static AudioDeviceIOProcID warm;
-static int tried;	/* last engage() actually flipped the profile */
+static int tried;	/* last engage() requested a switch */
 
 static void onsig(int s) { (void)s; quit = 1; }
 static void msleep(int ms) { usleep(ms * 1000); }
@@ -99,7 +103,8 @@ static UInt32
 u32(AudioObjectID o, UInt32 sel, UInt32 scope)
 {
 	UInt32 v = 0, n = sizeof v;
-	AudioObjectGetPropertyData(o, ADDR(sel, scope), 0, NULL, &n, &v);
+	if (AudioObjectGetPropertyData(o, ADDR(sel, scope), 0, NULL, &n, &v) || n != sizeof v)
+		return 0;
 	return v;
 }
 
@@ -158,19 +163,36 @@ input_for(AudioObjectID o)
 	return nstreams(o, INPT) ? o : 0;
 }
 
-/* First Bluetooth output that says it can do Stereo HFP. */
+static AudioDeviceID
+default_input(void)
+{
+	return u32(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultInputDevice, GLOB);
+}
+
+/* Running in another process, or unknown: leave the profile alone. */
 static int
-find(void)
+unused_input(AudioDeviceID mic)
+{
+	UInt32 running, n = sizeof running;
+
+	return !AudioObjectGetPropertyData(mic,
+	    ADDR(kAudioDevicePropertyDeviceIsRunningSomewhere, GLOB),
+	    0, NULL, &n, &running) && n == sizeof running && !running;
+}
+
+/* Pair only the system microphone with its own Bluetooth output. */
+static AudioDeviceID
+find(AudioDeviceID mic)
 {
 	UInt32 n = 0;
 	AudioObjectID *devs;
-	int found = 0;
+	AudioDeviceID found = 0;
 
-	out = in = 0;
-	if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject,
+	if (!mic || AudioObjectGetPropertyDataSize(kAudioObjectSystemObject,
 	    ADDR(kAudioHardwarePropertyDevices, GLOB), 0, NULL, &n) || !n)
 		return 0;
-	devs = malloc(n);
+	if (!(devs = malloc(n)))
+		return 0;
 	if (!AudioObjectGetPropertyData(kAudioObjectSystemObject,
 	    ADDR(kAudioHardwarePropertyDevices, GLOB), 0, NULL, &n, devs)) {
 		for (UInt32 i = 0; i < n / sizeof *devs && !found; i++) {
@@ -181,9 +203,8 @@ find(void)
 			if (!nstreams(devs[i], OUTP) || u32(devs[i], SHSP, GLOB) != 1 ||
 			    !settable(devs[i], BTFO))
 				continue;
-			out = devs[i];
-			in = input_for(out);
-			found = in != 0;
+			if (input_for(devs[i]) == mic)
+				found = devs[i];
 		}
 	}
 	free(devs);
@@ -193,10 +214,10 @@ find(void)
 /* shal = 0: an incompatible HID is connected and a switch would land at
  * 24 kHz (see top). A missing property counts as not blocked. */
 static int
-blocked(void)
+blocked(AudioDeviceID device)
 {
 	static int told;
-	int b = AudioObjectHasProperty(out, ADDR(SHAL, GLOB)) && !u32(out, SHAL, GLOB);
+	int b = AudioObjectHasProperty(device, ADDR(SHAL, GLOB)) && !u32(device, SHAL, GLOB);
 
 	if (b && !told)
 		fputs("btfo: blocked by a bluetooth mouse/keyboard (shal 0), waiting; "
@@ -221,12 +242,12 @@ setfmt(AudioObjectID o, SInt32 on)
 }
 
 static int
-waitprofile(UInt32 want, int ms)
+waitprofile(AudioDeviceID device, UInt32 want, int ms)
 {
 	for (; ms > 0; ms -= 20, msleep(20))
-		if (u32(out, AVCP, GLOB) == want)
+		if (u32(device, AVCP, GLOB) == want)
 			return 1;
-	return u32(out, AVCP, GLOB) == want;
+	return u32(device, AVCP, GLOB) == want;
 }
 
 static OSStatus
@@ -268,43 +289,57 @@ cool(void)
 static void
 release(void)
 {
+	AudioDeviceID device = out, mic = in;
+
 	cool();
-	if (out && u32(out, AVCP, GLOB) != TACL) {
-		msleep(60);
-		setfmt(out, 0);
-		waitprofile(TACL, 1000);
-	}
+	out = in = 0;
+	if (!device || u32(device, AVCP, GLOB) != TSCO)
+		return;
+	/* Let our IOProc stop, then check for a later microphone user. */
+	msleep(60);
+	if (input_for(device) == mic && unused_input(mic) &&
+	    u32(device, AVCP, GLOB) == TSCO && !setfmt(device, 0))
+		waitprofile(device, TACL, 1000);
 }
 
 static int
 engage(void)
 {
+	AudioDeviceID mic = default_input(), device = find(mic);
 	Float32 vol = -1;
 	UInt32 n = sizeof vol;
 	OSStatus s;
 
 	tried = 0;
-	if (!find())
+	if (!device || blocked(device) || u32(device, AVCP, GLOB) != TACL)
 		return 0;
-	if (blocked())
-		return 0;
-	if (u32(out, AVCP, GLOB) == TSCO) {	/* stale call link: bounce it */
-		setfmt(out, 0);
-		if (!waitprofile(TACL, 1000))
-			return 0;
-		msleep(500);
-	}
-	if (AudioObjectGetPropertyData(out, ADDR(VMVC, OUTP), 0, NULL, &n, &vol))
+	if (AudioObjectGetPropertyData(device, ADDR(VMVC, OUTP), 0, NULL, &n, &vol))
 		vol = -1;
+	/* Discovery can race a route change or another app opening the mic. */
+	if (quit || default_input() != mic || !unused_input(mic) ||
+	    blocked(device) || u32(device, AVCP, GLOB) != TACL)
+		return 0;
 	tried = 1;
-	if ((s = setfmt(out, 1)) || !waitprofile(TSCO, 1500)) {
+	if ((s = setfmt(device, 1)) || !waitprofile(device, TSCO, 1500)) {
 		fprintf(stderr, "btfo: no switch to stereo hfp (status %d)\n", (int)s);
-		setfmt(out, 0);
 		return 0;
 	}
+	out = device;
+	in = mic;
 	/* bluetoothd pushes a stale call volume for ~900 ms; push ours back. */
-	for (int ms = 0; vol >= 0 && ms < 900; ms += 50, msleep(50))
+	for (int ms = 0; ; ms += 50, msleep(50)) {
+		if (u32(device, AVCP, GLOB) != TSCO || !unused_input(mic)) {
+			out = in = 0;
+			return 0;
+		}
+		if (quit || default_input() != mic) {
+			release();
+			return 0;
+		}
+		if (vol < 0 || ms >= 900)
+			break;
 		AudioObjectSetPropertyData(out, ADDR(VMVC, OUTP), 0, NULL, sizeof vol, &vol);
+	}
 	if (AudioDeviceCreateIOProcID(in, idle, NULL, &warm) || !warm) {
 		warm = NULL;
 		release();
@@ -325,10 +360,11 @@ engage(void)
 static void
 status(void)
 {
+	AudioDeviceID in = default_input(), out = find(in);
 	UInt32 p;
 
-	if (!find()) {
-		puts("no stereo-hfp capable bluetooth headset");
+	if (!out) {
+		puts("default input is not a stereo-hfp capable bluetooth headset");
 		return;
 	}
 	p = CFSwapInt32HostToBig(u32(out, AVCP, GLOB));
@@ -347,10 +383,12 @@ main(int argc, char **argv)
 
 	if (argc > 1 && !strcmp(argv[1], "status"))
 		return status(), 0;
-	if (argc > 1 && !strcmp(argv[1], "off"))
-		return find() ? setfmt(out, 0) != 0 : 1;
+	if (argc > 1 && !strcmp(argv[1], "off")) {
+		fputs("btfo: cannot reset an unowned profile; stop the running btfo with Ctrl-C\n", stderr);
+		return 1;
+	}
 	if (argc > 1) {
-		fputs("usage: btfo [status|off]\n", stderr);
+		fputs("usage: btfo [status]\n", stderr);
 		return 2;
 	}
 	banner();
@@ -365,8 +403,15 @@ main(int argc, char **argv)
 		/* headset left, slept, or macOS dropped the link: try again.
 		 * A failed switch glitches the music, so those back off; just
 		 * waiting on a blocker or a missing headset costs nothing. */
-		if (!up || u32(out, AVCP, GLOB) != TSCO) {
+		if (up && u32(out, AVCP, GLOB) != TSCO) {
+			/* Losing sight of our switch also loses ownership. */
 			cool();
+			out = in = 0;
+			up = 0;
+		}
+		if (!up || in != default_input()) {
+			if (up)
+				release();
 			up = engage();
 			wait = up || !tried ? 2 : wait < 32 ? wait * 2 : 60;
 		}

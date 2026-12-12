@@ -42,12 +42,15 @@ PREFIX=/usr/local ./build.sh install # installs to $PREFIX/bin/btfo
 ## Usage
 
 ```sh
-btfo          # engage 48 kHz Stereo HFP; Ctrl-C hands the headset back to A2DP
+btfo          # follow the default microphone until Ctrl-C
 btfo status   # print what the headset reports, change nothing
-btfo off      # force A2DP (recover a stuck call link)
 ```
 
-While running, `btfo` keeps the link warm with an idle input IOProc (no streams enabled) and retries when the headset leaves, sleeps, or macOS drops the link—every 2 s while waiting for a headset or blocker, backing off up to 60 s after failed switches. `SIGINT`, `SIGTERM`, and `SIGHUP` release the headset back to A2DP.
+Select the headset under **System Settings → Sound → Input**. With a USB or built-in mic selected, `btfo` waits. With multiple headsets, only the output paired with the selected mic is eligible. An existing call profile (`tsco`), an unknown profile or a busy mic also makes `btfo` wait.
+
+An idle input IOProc keeps the link warm with no streams enabled. While waiting, `btfo` checks every two seconds and backs off up to 60 seconds after failed switches.
+
+On an input change or `SIGINT`, `SIGTERM` or `SIGHUP`, `btfo` stops its IOProc. It requests A2DP only after its own confirmed switch and only if the paired mic is idle. If another app is using the mic or the state is uncertain, it leaves the profile alone. The old `btfo off` command refuses to reset a link because a separate process cannot tell who opened it. Stop the original process with Ctrl-C.
 
 Illustrative `btfo status` output:
 
@@ -55,7 +58,7 @@ Illustrative `btfo status` output:
 out 100 in 101 shsp 1 shen 1 shal 1 profile tsco rate 48000/48000
 ```
 
-Fields: output/input CoreAudio device IDs (`out`, `in`), Stereo HFP capability/state flags (`shsp`, `shen`, `shal`, `-` if `shal` is absent), active profile (`tacl` for A2DP, `tsco` for Stereo HFP), and output/input sample rates in Hz.
+Fields: output/input CoreAudio device IDs (`out`, `in`), Stereo HFP capability/state flags (`shsp`, `shen`, `shal`, `-` if `shal` is absent), active profile (`tacl` for A2DP, `tsco` for a call profile), and output/input sample rates in Hz.
 
 ## Stuck at 24 kHz
 
@@ -78,6 +81,7 @@ log show --last 1m --predicate 'process == "bluetoothd"' | grep 'LE HID'
 ## Caveats
 
 - Uses private, undocumented CoreAudio properties (`'btfo'`, `'shsp'`, `'shen'`, `'shal'`, `'avcp'`); can break on any macOS update.
+- CoreAudio provides no exclusive ownership of the profile. A call can still start between the last check and a switch.
 - macOS only.
 
 ## License
