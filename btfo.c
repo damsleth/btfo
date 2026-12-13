@@ -4,12 +4,13 @@
  * Build: ./build.sh
  *
  *   btfo           engage, hold until Ctrl-C, then restore A2DP if idle
+ *   btfo serve     hold a client-selected input on request, until disconnect or idle timeout
  *   btfo status    print what the headset reports, change nothing
  *
- * Follow the macOS default input. Only a successful tacl -> tsco switch
- * belongs to this process. An existing tsco might be a real call. Never
- * bounce it, even after a timeout or on exit. A separate "off" process
- * has no way to establish ownership either.
+ * Standalone mode follows the macOS default input. Only a confirmed
+ * tacl -> tsco switch belongs to this process. An existing tsco might be
+ * a real call. Never bounce it, even after a timeout or on exit.
+ * A separate "off" process cannot establish ownership either.
  *
  * shal ("stereo HFP allowed", read-only) is bluetoothd's "no incompatible HID
  * connected" flag, sent to the HAL plugin as
@@ -39,7 +40,14 @@
  */
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
+#include <time.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +66,7 @@ enum { SHSP = 'shsp', SHEN = 'shen', SHAL = 'shal', BTFO = 'btfo', AVCP = 'avcp'
 static volatile sig_atomic_t quit;
 static AudioObjectID out, in;	/* set only after a confirmed switch */
 static AudioDeviceIOProcID warm;
+static int started;
 static int tried;	/* last engage() requested a switch */
 
 static void onsig(int s) { (void)s; quit = 1; }
@@ -150,6 +159,8 @@ input_for(AudioObjectID o)
 		return 0;
 	CFMutableStringRef s = CFStringCreateMutableCopy(NULL, 0, uid);
 	CFRelease(uid);
+	if (!s)
+		return 0;
 	if (CFStringFindAndReplace(s, CFSTR(":output"), CFSTR(":input"),
 	    CFRangeMake(0, CFStringGetLength(s)), 0)) {
 		n = sizeof dev;
@@ -180,7 +191,16 @@ unused_input(AudioDeviceID mic)
 	    0, NULL, &n, &running) && n == sizeof running && !running;
 }
 
-/* Pair only the system microphone with its own Bluetooth output. */
+static int
+bluetooth(AudioDeviceID d)
+{
+	UInt32 t = u32(d, kAudioDevicePropertyTransportType, GLOB);
+
+	return t == kAudioDeviceTransportTypeBluetooth ||
+	    t == kAudioDeviceTransportTypeBluetoothLE;
+}
+
+/* Pair only the requested microphone with its own Bluetooth output. */
 static AudioDeviceID
 find(AudioDeviceID mic)
 {
@@ -188,7 +208,7 @@ find(AudioDeviceID mic)
 	AudioObjectID *devs;
 	AudioDeviceID found = 0;
 
-	if (!mic || AudioObjectGetPropertyDataSize(kAudioObjectSystemObject,
+	if (!mic || !bluetooth(mic) || AudioObjectGetPropertyDataSize(kAudioObjectSystemObject,
 	    ADDR(kAudioHardwarePropertyDevices, GLOB), 0, NULL, &n) || !n)
 		return 0;
 	if (!(devs = malloc(n)))
@@ -196,9 +216,7 @@ find(AudioDeviceID mic)
 	if (!AudioObjectGetPropertyData(kAudioObjectSystemObject,
 	    ADDR(kAudioHardwarePropertyDevices, GLOB), 0, NULL, &n, devs)) {
 		for (UInt32 i = 0; i < n / sizeof *devs && !found; i++) {
-			UInt32 t = u32(devs[i], kAudioDevicePropertyTransportType, GLOB);
-			if (t != kAudioDeviceTransportTypeBluetooth &&
-			    t != kAudioDeviceTransportTypeBluetoothLE)
+			if (!bluetooth(devs[i]))
 				continue;
 			if (!nstreams(devs[i], OUTP) || u32(devs[i], SHSP, GLOB) != 1 ||
 			    !settable(devs[i], BTFO))
@@ -259,21 +277,31 @@ idle(AudioObjectID d, const AudioTimeStamp *now, const AudioBufferList *i,
 }
 
 /* Tell CoreAudio this IOProc wants no streams: the device runs, nothing is read. */
-static void
+static int
 streamsoff(UInt32 scope)
 {
-	UInt32 n = nstreams(in, scope);
-	UInt32 sz = offsetof(AudioHardwareIOProcStreamUsage, mStreamIsOn) + n * sizeof(UInt32);
+	UInt32 n, sz;
 	AudioHardwareIOProcStreamUsage *u;
+	OSStatus status;
 
+	if (AudioObjectGetPropertyDataSize(in, ADDR(kAudioDevicePropertyStreams, scope),
+	    0, NULL, &n) || n % sizeof(AudioStreamID))
+		return 0;
 	if (!n)
-		return;
-	u = calloc(1, sz);
+		return 1;
+	n /= sizeof(AudioStreamID);
+	if (n > (UINT32_MAX - offsetof(AudioHardwareIOProcStreamUsage, mStreamIsOn)) /
+	    sizeof(UInt32))
+		return 0;
+	sz = offsetof(AudioHardwareIOProcStreamUsage, mStreamIsOn) + n * sizeof(UInt32);
+	if (!(u = calloc(1, sz)))
+		return 0;
 	u->mIOProc = warm;
 	u->mNumberStreams = n;
-	AudioObjectSetPropertyData(in, ADDR(kAudioDevicePropertyIOProcStreamUsage, scope),
+	status = AudioObjectSetPropertyData(in, ADDR(kAudioDevicePropertyIOProcStreamUsage, scope),
 	    0, NULL, sz, u);
 	free(u);
+	return status == noErr;
 }
 
 static void
@@ -281,7 +309,9 @@ cool(void)
 {
 	if (!warm)
 		return;
-	AudioDeviceStop(in, warm);
+	if (started)
+		AudioDeviceStop(in, warm);
+	started = 0;
 	AudioDeviceDestroyIOProcID(in, warm);
 	warm = NULL;
 }
@@ -303,9 +333,21 @@ release(void)
 }
 
 static int
-engage(void)
+requested(AudioDeviceID mic, int client)
 {
-	AudioDeviceID mic = default_input(), device = find(mic);
+	char c;
+
+	if (quit)
+		return 0;
+	if (client < 0)
+		return default_input() == mic;
+	return recv(client, &c, 1, MSG_PEEK) < 0 && errno == EAGAIN;
+}
+
+static int
+engage(AudioDeviceID mic, int client)
+{
+	AudioDeviceID device = find(mic);
 	Float32 vol = -1;
 	UInt32 n = sizeof vol;
 	OSStatus s;
@@ -316,7 +358,7 @@ engage(void)
 	if (AudioObjectGetPropertyData(device, ADDR(VMVC, OUTP), 0, NULL, &n, &vol))
 		vol = -1;
 	/* Discovery can race a route change or another app opening the mic. */
-	if (quit || default_input() != mic || !unused_input(mic) ||
+	if (!requested(mic, client) || !unused_input(mic) ||
 	    blocked(device) || u32(device, AVCP, GLOB) != TACL)
 		return 0;
 	tried = 1;
@@ -332,7 +374,7 @@ engage(void)
 			out = in = 0;
 			return 0;
 		}
-		if (quit || default_input() != mic) {
+		if (!requested(mic, client)) {
 			release();
 			return 0;
 		}
@@ -345,9 +387,12 @@ engage(void)
 		release();
 		return 0;
 	}
-	streamsoff(INPT);
-	streamsoff(OUTP);
-	if (AudioDeviceStart(in, warm) || rate(out) < 48000 || rate(in) < 48000) {
+	if (!streamsoff(INPT) || !streamsoff(OUTP) || !requested(mic, client)) {
+		release();
+		return 0;
+	}
+	started = AudioDeviceStart(in, warm) == noErr;
+	if (!started || rate(out) != 48000 || rate(in) != 48000) {
 		fprintf(stderr, "btfo: link came up at %.0f/%.0f Hz, backing off\n",
 		    rate(out), rate(in));
 		release();
@@ -355,6 +400,229 @@ engage(void)
 	}
 	fprintf(stderr, "btfo: engaged, out %.0f Hz, in %.0f Hz\n", rate(out), rate(in));
 	return 1;
+}
+
+/* One connection owns the hold. Never switch in the background while a
+ * client may already be recording with ordinary HFP. */
+static int64_t
+millis(void)
+{
+	return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000;
+}
+
+static int
+prepare(char *line, int client, unsigned *minutes)
+{
+	static AudioDeviceID failed_mic;
+	static int64_t retry;
+	static unsigned delay;
+	unsigned long mic, mins;
+	char *p = line + 8, *end;
+
+	if (strncmp(line, "prepare ", 8) || *p < '0' || *p > '9')
+		return 0;
+	mic = strtoul(p, &end, 10);
+	if (!mic || mic > UINT32_MAX || *end != ' ')
+		return 0;
+	p = end + 1;
+	if (*p < '0' || *p > '9')
+		return 0;
+	mins = strtoul(p, &end, 10);
+	if (*end || mins > 60)
+		return 0;
+	*minutes = (unsigned)mins;
+	if (warm)
+		return in == mic && u32(out, AVCP, GLOB) == TSCO &&
+		    rate(out) == 48000 && rate(in) == 48000;
+	if (mic == failed_mic && millis() < retry)
+		return 0;
+	if (engage((AudioDeviceID)mic, client)) {
+		delay = 0;
+		return 1;
+	}
+	if (tried) {
+		delay = mic != failed_mic || !delay ? 2 : delay < 32 ? delay * 2 : 60;
+		failed_mic = (AudioDeviceID)mic;
+		retry = millis() + 1000 * delay;
+	}
+	return 0;
+}
+
+static int
+peer(int listener)
+{
+	int fd = accept(listener, NULL, NULL);
+	uid_t uid;
+	gid_t gid;
+
+	if (fd < 0)
+		return -1;
+	if (getpeereid(fd, &uid, &gid) || uid != geteuid() ||
+	    fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static void
+unavailable(int fd)
+{
+	(void)write(fd, "unavailable\n", 12);
+	close(fd);
+}
+
+static void
+session(int listener, int fd)
+{
+	struct pollfd fds[] = { { fd, POLLIN, 0 }, { listener, POLLIN, 0 } };
+	char line[64], c;
+	unsigned used = 0, minutes = 0;
+	int64_t idle_until = 0, read_by = millis() + 1000;
+
+	while (!quit) {
+		int64_t now = millis(), wait = 1000;
+		if (idle_until && idle_until - now < wait)
+			wait = idle_until - now;
+		if (read_by && read_by - now < wait)
+			wait = read_by - now;
+		if (wait <= 0)
+			break;
+		if (poll(fds, 2, (int)wait) < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (quit || (idle_until && millis() >= idle_until) ||
+		    (read_by && millis() >= read_by))
+			break;
+		if (warm && (!fds[0].revents || !used) && u32(out, AVCP, GLOB) != TSCO) {
+			cool();
+			out = in = 0;
+			break;
+		}
+		if (!fds[0].revents) {
+			if (fds[1].revents) {
+				int other = peer(listener);
+				if (other >= 0)
+					unavailable(other);
+			}
+			continue;
+		}
+		if (read(fd, &c, 1) != 1)
+			break;
+		if (c != '\n') {
+			if (!c || used == sizeof line - 1)
+				goto reject;
+			if (!read_by)
+				read_by = millis() + 1000;
+			line[used++] = c;
+			continue;
+		}
+		line[used] = '\0';
+		used = read_by = 0;
+		if (warm && !strcmp(line, "end")) {
+			if (minutes && !idle_until)
+				idle_until = millis() + minutes * 60000;
+			continue;
+		}
+		if (!prepare(line, fd, &minutes))
+			goto reject;
+		idle_until = 0;
+		if (write(fd, "ready\n", 6) != 6)
+			break;
+	}
+	close(fd);
+	return;
+reject:
+	unavailable(fd);
+}
+
+/* Never unlink a live listener, a symlink, or another user's socket. */
+static int
+stale(struct sockaddr_un *addr)
+{
+	struct stat before, after;
+	int fd, dead;
+
+	if (lstat(addr->sun_path, &before) || !S_ISSOCK(before.st_mode) ||
+	    before.st_uid != geteuid())
+		return 0;
+	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0)
+		return 0;
+	dead = fcntl(fd, F_SETFL, O_NONBLOCK) == 0 &&
+	    connect(fd, (struct sockaddr *)addr, sizeof *addr) < 0 && errno == ECONNREFUSED;
+	close(fd);
+	return dead && !lstat(addr->sun_path, &after) && before.st_ino == after.st_ino;
+}
+
+static int
+serve(void)
+{
+	struct sockaddr_un addr = { .sun_len = sizeof addr, .sun_family = AF_UNIX };
+	char *path = addr.sun_path, lockpath[sizeof addr.sun_path + 6];
+	size_t len = sizeof addr.sun_path;
+	size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, path, len);
+	struct pollfd p = { -1, POLLIN, 0 };
+	int lock, created, result = 1;
+
+	if (n < 2 || n > len ||
+	    strlcat(path, path[n - 2] == '/' ? "btfo.sock" : "/btfo.sock", len) >= len) {
+		fputs("btfo: no usable per-user socket path\n", stderr);
+		return 1;
+	}
+	signal(SIGPIPE, SIG_IGN);
+	umask(0177);
+	/* Protect the gap between bind and listen from another helper launch. */
+	snprintf(lockpath, sizeof lockpath, "%s.lock", path);
+	lock = open(lockpath, O_CREAT | O_EXCL | O_EXLOCK | O_NONBLOCK | O_WRONLY, 0600);
+	created = lock >= 0;
+	if (!created && errno == EEXIST)
+		lock = open(lockpath, O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_WRONLY);
+	if (lock < 0) {
+		perror("btfo: helper lock");
+		return 1;
+	}
+	p.fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (p.fd < 0 || fcntl(p.fd, F_SETFL, O_NONBLOCK) < 0) {
+		perror("btfo: socket");
+		goto done;
+	}
+	if (bind(p.fd, (struct sockaddr *)&addr, sizeof addr) &&
+	    (errno != EADDRINUSE || !stale(&addr) || unlink(path) ||
+	    bind(p.fd, (struct sockaddr *)&addr, sizeof addr))) {
+		perror("btfo: bind");
+		goto done;
+	}
+	if (chmod(path, 0600) || listen(p.fd, 4)) {
+		perror("btfo: listen");
+		goto cleanup;
+	}
+	while (!quit) {
+		int rc = poll(&p, 1, 1000);
+		if (rc < 0 && errno != EINTR) {
+			perror("btfo: poll");
+			goto cleanup;
+		}
+		if (rc > 0 && !quit) {
+			int fd = peer(p.fd);
+			if (fd >= 0) {
+				session(p.fd, fd);
+				release();
+			}
+		}
+	}
+	result = 0;
+cleanup:
+	unlink(path);
+done:
+	if (p.fd >= 0)
+		close(p.fd);
+	if (created)
+		unlink(lockpath);
+	close(lock);
+	return result;
 }
 
 static void
@@ -379,7 +647,7 @@ status(void)
 int
 main(int argc, char **argv)
 {
-	int up, wait = 2;
+	int up, wait = 2, helper = argc == 2 && !strcmp(argv[1], "serve");
 
 	if (argc > 1 && !strcmp(argv[1], "status"))
 		return status(), 0;
@@ -387,15 +655,17 @@ main(int argc, char **argv)
 		fputs("btfo: cannot reset an unowned profile; stop the running btfo with Ctrl-C\n", stderr);
 		return 1;
 	}
-	if (argc > 1) {
-		fputs("usage: btfo [status]\n", stderr);
+	if (argc > 1 && !helper) {
+		fputs("usage: btfo [status|serve]\n", stderr);
 		return 2;
 	}
 	banner();
 	signal(SIGINT, onsig);
 	signal(SIGTERM, onsig);
 	signal(SIGHUP, onsig);
-	up = engage();
+	if (helper)
+		return serve();
+	up = engage(default_input(), -1);
 	while (!quit) {
 		sleep(wait);
 		if (quit)
@@ -412,7 +682,7 @@ main(int argc, char **argv)
 		if (!up || in != default_input()) {
 			if (up)
 				release();
-			up = engage();
+			up = engage(default_input(), -1);
 			wait = up || !tried ? 2 : wait < 32 ? wait * 2 : 60;
 		}
 	}
