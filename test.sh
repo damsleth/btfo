@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp/test"; rmdir "$tmp"' EXIT
+trap 'rm -f "$tmp/test" "$tmp/btfo.sock.lock"; rmdir "$tmp"' EXIT
 cc -Wall -Werror -framework CoreAudio -framework CoreFoundation -x c -o "$tmp/test" - <<'C'
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -213,6 +213,15 @@ main(int argc, char **argv)
 	stream_fail = 1;
 	assert(!engage(default_input(), -1) && !warm && !out && !in);
 	assert(off == 5 && starts == stops);
+	stream_fail = 0;
+	profile = 'tacl';
+	assert(engage(default_input(), -1));
+	profile = 'tacl';
+	unsigned minutes;
+	assert(!prepare("prepare 55 5", -1, &minutes));
+	profile = 'tsco'; /* a new call started before session cleanup */
+	release();
+	assert(off == 5 && starts == stops && !warm && !out && !in);
 	puts("btfo simulated routing and ownership checks passed");
 }
 C
@@ -294,6 +303,7 @@ finally:
         server.terminate()
     log = server.communicate(timeout=5)[1].decode().splitlines()
 assert server.returncode == 0 and not os.path.exists(path)
+assert os.path.isfile(path + ".lock")
 assert [s for s in log if s.startswith("write ")] == [
     "write 53 1", "write 53 0", "write 52 1", "write 52 0", "write 53 1", "write 53 0"
 ], log

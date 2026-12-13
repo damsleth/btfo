@@ -431,9 +431,14 @@ prepare(char *line, int client, unsigned *minutes)
 	if (*end || mins > 60)
 		return 0;
 	*minutes = (unsigned)mins;
-	if (warm)
-		return in == mic && u32(out, AVCP, GLOB) == TSCO &&
-		    rate(out) == 48000 && rate(in) == 48000;
+	if (warm) {
+		if (u32(out, AVCP, GLOB) != TSCO) {
+			cool();
+			out = in = 0;
+			return 0;
+		}
+		return in == mic && rate(out) == 48000 && rate(in) == 48000;
+	}
 	if (mic == failed_mic && millis() < retry)
 		return 0;
 	if (engage((AudioDeviceID)mic, client)) {
@@ -565,7 +570,7 @@ serve(void)
 	size_t len = sizeof addr.sun_path;
 	size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, path, len);
 	struct pollfd p = { -1, POLLIN, 0 };
-	int lock, created, result = 1;
+	int lock, result = 1;
 
 	if (n < 2 || n > len ||
 	    strlcat(path, path[n - 2] == '/' ? "btfo.sock" : "/btfo.sock", len) >= len) {
@@ -576,10 +581,8 @@ serve(void)
 	umask(0177);
 	/* Protect the gap between bind and listen from another helper launch. */
 	snprintf(lockpath, sizeof lockpath, "%s.lock", path);
-	lock = open(lockpath, O_CREAT | O_EXCL | O_EXLOCK | O_NONBLOCK | O_WRONLY, 0600);
-	created = lock >= 0;
-	if (!created && errno == EEXIST)
-		lock = open(lockpath, O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_WRONLY);
+	/* Leave the inode in place so overlapping launches share one lock. */
+	lock = open(lockpath, O_CREAT | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_WRONLY, 0600);
 	if (lock < 0) {
 		perror("btfo: helper lock");
 		return 1;
@@ -619,8 +622,6 @@ cleanup:
 done:
 	if (p.fd >= 0)
 		close(p.fd);
-	if (created)
-		unlink(lockpath);
 	close(lock);
 	return result;
 }
